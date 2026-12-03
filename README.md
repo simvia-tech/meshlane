@@ -80,6 +80,11 @@ and writes all of the following and converts smoothly between them:
     readable by Salome / medfile / mdump
   - extended field data types (float32/64, int32/64)
   - robust handling of missing `FAS` / `NOEUD` / `GRO` sections and merged cell blocks
+- **OBJ → STL for snappyHexMesh**: the OBJ reader resolves relative (negative) face
+  indices, as written by the QGIS 3D scene export, and keeps the `o`/`g` names as cell
+  sets; the ASCII STL writer triangulates quads and polygons and writes one named
+  `solid` per cell set, which snappyHexMesh reads as separate regions (the STL reader
+  reads them back as cell sets).
 - Encoding and parsing robustness fixes (Latin-1 metadata, group name parsing).
 
 ## Installation
@@ -118,6 +123,18 @@ meshlane compress   input.vtu              # compress the mesh file
 meshlane decompress input.vtu              # decompress the mesh file
 meshlane binary     input.msh              # convert to binary format
 meshlane ascii      input.msh              # convert to ASCII format
+```
+
+`convert` can also scale and move the points (`--scale` first, then `--translate`) and
+merge cell sets by name pattern. For instance, from a QGIS 3D scene export (coordinates
+normalized, buildings split into tiles) to a named multi-solid STL in metres:
+
+<!--pytest-codeblocks:skip-->
+
+```sh
+meshlane convert scene.obj site.stl --ascii \
+    --scale 2.205 --translate 0 0 -2.4 \
+    --merge-sets "buildings*:buildings" --merge-sets "Terrain*:terrain"
 ```
 
 In Python, read a mesh:

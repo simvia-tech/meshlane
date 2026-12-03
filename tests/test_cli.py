@@ -78,3 +78,37 @@ def test_ascii_binary(tmp_path):
     meshlane._cli.main(["binary", str(infile)])
     mesh = meshlane.read(infile)
     assert is_same_mesh(input_mesh, mesh, atol=1.0e-12)
+
+
+def test_convert_obj_to_named_stl(tmp_path):
+    from .test_obj import QGIS_OBJ
+
+    infile = tmp_path / "scene.obj"
+    infile.write_text(QGIS_OBJ)
+    outfile = tmp_path / "scene.stl"
+    meshlane._cli.main(
+        [
+            "convert",
+            str(infile),
+            str(outfile),
+            "--ascii",
+            "--scale",
+            "100",
+            "--translate",
+            "1",
+            "2",
+            "3",
+            "--merge-sets",
+            "buildings_*:buildings",
+        ]
+    )
+    text = outfile.read_text()
+    assert "solid ground" in text and "solid buildings" in text
+    assert "CHUNK" not in text
+
+    mesh = meshlane.read(outfile)
+    assert np.allclose(mesh.points.min(axis=0), [1, 2, 3])
+    assert np.allclose(mesh.points.max(axis=0), [101, 102, 103])
+    sizes = {k: len(v[0]) for k, v in mesh.cell_sets.items()}
+    # 1 triangle + 1 quad split in two
+    assert sizes == {"ground": 2, "buildings": 3}

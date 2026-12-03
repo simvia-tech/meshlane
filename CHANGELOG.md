@@ -8,7 +8,21 @@ top; the meshio history follows below.
 
 ## Unreleased
 
+### Added
+- STL writer: each cell set becomes a named `solid` in ASCII files (one region per
+  set for snappyHexMesh); triangles in no set go to a last, unnamed solid. `solids=False`
+  writes a single solid. The STL reader reads the solid names back as cell sets.
+- CLI `convert`: `--scale` (one factor or one per axis) and `--translate DX DY DZ`
+  move the points; `--merge-sets PATTERN:NAME` merges the cell sets matching a
+  shell-style pattern into one set.
+
 ### Fixed
+- OBJ reader: negative (relative) face indices are resolved against the vertices read
+  so far; they were read as absolute indices, giving wrong faces on files written by
+  QGIS 3D scene export and other tools.
+- OBJ reader: the names of the `o` and `g` statements are kept as cell sets (`o` lines
+  were ignored, `g` groups kept only a number).
+- STL writer: quads and polygons are triangulated instead of being discarded.
 - OpenFOAM reader: warped hexahedra (and tetrahedra, pyramids, wedges) are no longer
   turned inside out. The cell orientation now comes from the outward faces given by
   owner/neighbour instead of a sign test on one corner, which disagreed with the cell

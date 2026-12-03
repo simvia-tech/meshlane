@@ -1,3 +1,4 @@
+import fnmatch
 import sys
 
 import numpy as np
@@ -51,15 +52,87 @@ def add_args(parser):
         help="if possible, convert integer data to sets (useful if the output type does not support integer data)",
     )
     parser.add_argument(
+        "--scale",
+        type=float,
+        nargs="+",
+        metavar="S",
+        help="multiply the point coordinates by S (one factor, or one per axis); "
+        "applied before --translate",
+    )
+    parser.add_argument(
+        "--translate",
+        type=float,
+        nargs=3,
+        metavar=("DX", "DY", "DZ"),
+        help="add (DX, DY, DZ) to the point coordinates, after --scale",
+    )
+    parser.add_argument(
+        "--merge-sets",
+        type=str,
+        action="append",
+        metavar="PATTERN:NAME",
+        help="merge the cell sets whose name matches PATTERN (shell-style, e.g. "
+        "'buildings*') into one set NAME; can be given several times",
+    )
+    parser.add_argument(
         "--remove-duplicates",
         action="store_true",
         help="remove duplicate cells (cells sharing the same node set); off by default",
     )
 
 
+def _transform(mesh, scale, translate):
+    """Scale, then translate the point coordinates."""
+    dim = mesh.points.shape[1]
+    points = np.asarray(mesh.points, dtype=float)
+    if scale:
+        if len(scale) not in (1, dim):
+            error(f"--scale takes 1 or {dim} values, got {len(scale)}.")
+            sys.exit(1)
+        points = points * np.asarray(scale, dtype=float)
+    if translate:
+        points = points + np.asarray(translate, dtype=float)[:dim]
+    mesh.points = points
+
+
+def merge_cell_sets(mesh, pattern: str, name: str) -> int:
+    """Merge the cell sets matching ``pattern`` into one set ``name``.
+
+    Returns the number of sets merged.
+    """
+    matched = [k for k in mesh.cell_sets if fnmatch.fnmatchcase(k, pattern)]
+    if not matched:
+        return 0
+    merged = []
+    for b in range(len(mesh.cells)):
+        parts = [
+            np.asarray(mesh.cell_sets[k][b], dtype=int)
+            for k in matched
+            if mesh.cell_sets[k][b] is not None
+        ]
+        merged.append(np.unique(np.concatenate(parts)) if parts else np.array([], int))
+    for k in matched:
+        del mesh.cell_sets[k]
+    mesh.cell_sets[name] = merged
+    return len(matched)
+
+
 def _process(mesh, args):
     # Some converters (like VTK) require `points` to be contiguous.
+    if getattr(args, "scale", None) or getattr(args, "translate", None):
+        _transform(mesh, args.scale, args.translate)
     mesh.points = np.ascontiguousarray(mesh.points)
+
+    for spec in getattr(args, "merge_sets", None) or []:
+        pattern, sep, name = spec.rpartition(":")
+        if not sep or not pattern or not name:
+            error(f"--merge-sets expects PATTERN:NAME, got '{spec}'.")
+            sys.exit(1)
+        n = merge_cell_sets(mesh, pattern, name)
+        if n:
+            print(f"Merged {n} cell set(s) matching '{pattern}' into '{name}'.")
+        else:
+            warn(f"No cell set matches '{pattern}'.")
 
     # Duplicate (coincident) cells: remove on request, otherwise just warn.
     if args.remove_duplicates:
