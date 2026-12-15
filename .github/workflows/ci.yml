@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
   workflow_call:
+  # Daily run for the quality dashboard: new CVEs appear without any commit.
+  schedule:
+    - cron: "30 1 * * *"
 
 jobs:
   test:
@@ -13,7 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        # Scheduled runs only need the Python version the quality reports come from.
+        python-version: ${{ fromJSON(github.event_name == 'schedule' && '["3.12"]' || '["3.10", "3.11", "3.12"]') }}
 
     steps:
       - name: Check out repository (with LFS)
@@ -30,12 +34,18 @@ jobs:
           pip install tox
           pip install -e ".[all]"
 
+      # Coverage (Cobertura) and test results (JUnit) for the quality dashboard and Codacy.
       - name: Run tests
-        run: tox -- --cov meshlane --cov-report xml --cov-report term
+        run: |
+          mkdir -p reports
+          tox -- --cov meshlane --cov-report xml:reports/coverage-python.xml --cov-report term --junitxml=reports/junit-python.xml
 
-      - name: Upload coverage
-        uses: codecov/codecov-action@v3
-        if: ${{ matrix.python-version == '3.12' }}
+      # One Python version is enough for the reports.
+      - if: always() && matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-python
+          path: reports/
 
       - name: Build distributable artifacts
         run: |
@@ -47,3 +57,279 @@ jobs:
           python -m venv /tmp/install_test
           /tmp/install_test/bin/pip install dist/meshlane-*.whl
           /tmp/install_test/bin/meshlane --help
+
+  quality-reports:
+    needs: [test]
+    if: always() && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    env:
+      PYTHON_PATHS: "src/meshlane"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v7
+        continue-on-error: true  # no test job uploaded reports
+        with:
+          pattern: reports-*
+          path: reports/
+          merge-multiple: true
+      - name: Collect quality reports
+        shell: bash
+        run: |
+          # Each block is one && chain: a failing tool only leaves its metric at n/a.
+          mkdir -p reports
+          fetch() { curl -sSfL --retry 3 --retry-all-errors "$@"; }
+          # Scanners exit 1 (osv-scanner) or 2 (lychee) when they find something: still a valid report.
+          found_ok() { s=$?; [ $s -eq 0 ] || [ $s -eq "$1" ]; }
+
+          echo "== Vulnerable dependencies (osv-scanner, every lockfile)"
+          fetch -o /tmp/osv-scanner https://github.com/google/osv-scanner/releases/download/v2.7.0/osv-scanner_linux_amd64 &&
+            chmod +x /tmp/osv-scanner &&
+            { /tmp/osv-scanner scan source -r --format sarif --output-file reports/vulns-osv.sarif . > /dev/null; found_ok 1; } ||
+            echo "skipped"
+
+          if [ -n "$PYTHON_PATHS" ]; then
+            echo "== Python documented share (interrogate)"
+            fetch https://astral.sh/uv/0.9.5/install.sh | sh > /dev/null &&
+              export PATH="$HOME/.local/bin:$PATH" &&
+              uv run -q --no-project --with interrogate==1.7.0 python - $PYTHON_PATHS <<'EOF' || echo "skipped"
+          import json, sys
+          from interrogate import config, coverage
+          conf = config.InterrogateConfig(ignore_private=True, ignore_semiprivate=True, ignore_magic=True, ignore_nested_functions=True)
+          r = coverage.InterrogateCoverage(paths=sys.argv[1:], conf=conf).get_coverage()
+          json.dump({"total": r.total, "missing": r.missing}, open("reports/docs-python.json", "w"))
+          EOF
+          fi
+
+          if [ -n "$TS_PATHS$GO_PATHS$RUST_PATHS" ]; then
+            echo "== Documented share of the TypeScript, Go and Rust code (exported items with a doc comment)"
+            cat > /tmp/docs-count.cjs <<'DOCS'
+            // Documented share of a language: how many exported items have a doc comment.
+            // Usage: node docs-count.cjs <ts|go|rust> <output.json> <path>...
+            // Writes {"total": N, "missing": M}, the format of docs-python.json, and prints a summary.
+            // Embedded in templates/github-actions.yml and templates/gitlab-ci.yml (test_docs_count.py
+            // checks they are the same).
+            const fs = require('fs')
+            const path = require('path')
+
+            const [lang, out, ...roots] = process.argv.slice(2)
+
+            // Tests, build output, vendored and generated code are not API to document.
+            const SKIP_DIR =
+              /(^|\/)(node_modules|vendor|dist|build|out|target|coverage|\.next|\.svelte-kit|migrations|generated|__generated__|tests?|__tests__|testdata|benches)(\/|$)/
+            const LANGS = {
+              ts: {
+                files: /\.(tsx?|jsx?|mjs|svelte)$/,
+                skip: /\.(d\.ts|(test|spec|stories)\.[jt]sx?|min\.js)$|\.config\.[mc]?[jt]s$|(^|\/)payload-types\.ts$/,
+              },
+              go: { files: /\.go$/, skip: /(_test|_gen|\.pb)\.go$/ },
+              rust: { files: /\.rs$/, skip: /$^/ },
+            }
+
+            function files(p, l) {
+              if (SKIP_DIR.test(p) || l.skip.test(p)) return []
+              const stat = fs.statSync(p, { throwIfNoEntry: false })
+              if (!stat) return []
+              if (stat.isDirectory()) return fs.readdirSync(p).flatMap((f) => files(path.join(p, f), l))
+              return l.files.test(p) ? [p] : []
+            }
+
+            // TypeScript, JavaScript, JSX/TSX and the scripts of Svelte components, with the TypeScript compiler.
+            function tsCounter() {
+              const ts = require('typescript')
+              const K = ts.SyntaxKind
+              const exportedBy = (n) => ts.getModifiers(n)?.some((m) => m.kind === K.ExportKeyword)
+              const functionLike = (n) => n && (ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isClassExpression(n))
+              // memo(() => ...), forwardRef(function ...): the usual way to write a React component
+              const component = (n) => functionLike(n) || (n && ts.isCallExpression(n) && n.arguments.some(functionLike))
+              const documented = (n) =>
+                ts.getJSDocCommentsAndTags(n).some((d) => ts.isJSDoc(d) && (d.comment?.length || d.tags?.length))
+              const hidden = (m) => ts.getModifiers(m)?.some((x) => x.kind === K.PrivateKeyword || x.kind === K.ProtectedKeyword)
+
+              function code(text, kind) {
+                const source = ts.createSourceFile('x', text, ts.ScriptTarget.Latest, true, kind)
+                const declared = new Map() // top-level name -> {node (where the JSDoc is), class?}
+                const items = new Map() // exported item -> node carrying its JSDoc
+                const reexported = []
+                const overloads = new Map() // function name -> its overload signatures, where the JSDoc may be
+                for (const node of source.statements) {
+                  if (
+                    ts.isFunctionDeclaration(node) ||
+                    ts.isClassDeclaration(node) ||
+                    ts.isInterfaceDeclaration(node) ||
+                    ts.isTypeAliasDeclaration(node) ||
+                    ts.isEnumDeclaration(node)
+                  ) {
+                    if (ts.isFunctionDeclaration(node) && !node.body) {
+                      // An overload signature: not an item itself, but it can carry the documentation.
+                      if (node.name) overloads.set(node.name.text, [...(overloads.get(node.name.text) ?? []), node])
+                      continue
+                    }
+                    const entry = { node, cls: ts.isClassDeclaration(node) ? node : null }
+                    if (node.name) declared.set(node.name.text, entry)
+                    if (exportedBy(node)) items.set(node, entry)
+                  } else if (ts.isVariableStatement(node)) {
+                    for (const d of node.declarationList.declarations) {
+                      // Components and constants count (not `let`: in Svelte those are props).
+                      const isConst = node.declarationList.flags & ts.NodeFlags.Const
+                      if (!ts.isIdentifier(d.name) || !d.initializer || !(isConst || component(d.initializer))) continue
+                      const entry = { node, cls: ts.isClassExpression(d.initializer) ? d.initializer : null }
+                      declared.set(d.name.text, entry)
+                      if (exportedBy(node)) items.set(d, entry)
+                    }
+                  } else if (ts.isExportAssignment(node) && ts.isIdentifier(node.expression)) {
+                    reexported.push(node.expression.text) // export default Page
+                  } else if (ts.isExportDeclaration(node) && !node.moduleSpecifier && node.exportClause?.elements) {
+                    for (const e of node.exportClause.elements) reexported.push((e.propertyName ?? e.name).text) // export { a, b }
+                  }
+                }
+                for (const name of reexported) {
+                  const entry = declared.get(name)
+                  if (entry && ![...items.values()].includes(entry)) items.set(entry.node, entry)
+                }
+                let total = 0
+                let missing = 0
+                for (const { node, cls } of items.values()) {
+                  total += 1
+                  const signatures = (ts.isFunctionDeclaration(node) && overloads.get(node.name?.text)) || []
+                  if (![node, ...signatures].some(documented)) missing += 1
+                  // public methods of an exported class
+                  for (const m of cls?.members ?? []) {
+                    if (!ts.isMethodDeclaration(m) || hidden(m) || /^[_#]/.test(m.name.getText())) continue
+                    total += 1
+                    if (!documented(m)) missing += 1
+                  }
+                }
+                return { total, missing }
+              }
+
+              return (file) => {
+                const text = fs.readFileSync(file, 'utf8')
+                if (!file.endsWith('.svelte')) {
+                  const kind = /\.tsx$/.test(file)
+                    ? ts.ScriptKind.TSX
+                    : /\.jsx$/.test(file)
+                      ? ts.ScriptKind.JSX
+                      : /\.m?js$/.test(file)
+                        ? ts.ScriptKind.JS
+                        : ts.ScriptKind.TS
+                  return code(text, kind)
+                }
+                // A component is one item, documented by a comment opening the file or its script; the
+                // functions it exports from its scripts count like any module.
+                const scripts = [...text.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1])
+                const header = /^\s*<!--/.test(text) || scripts.some((s) => /^\s*\/\*\*/.test(s))
+                const sum = { total: 1, missing: header ? 0 : 1 }
+                for (const s of scripts) {
+                  const c = code(s, ts.ScriptKind.TS)
+                  sum.total += c.total
+                  sum.missing += c.missing
+                }
+                return sum
+              }
+            }
+
+            // Go: exported funcs, methods of exported types, types, consts and vars, documented by the
+            // comment line right above (gofmt keeps it there).
+            function goCounter() {
+              return (file) => {
+                const text = fs.readFileSync(file, 'utf8')
+                if (/^\/\/ Code generated .* DO NOT EDIT\.$/m.test(text.slice(0, 2000))) return { total: 0, missing: 0 }
+                const lines = text.split('\n')
+                let total = 0
+                let missing = 0
+                lines.forEach((line, i) => {
+                  const fn = line.match(/^func\s+(?:\(\s*\w*\s*\*?\s*([A-Za-z_]\w*)[^)]*\)\s*)?([A-Z]\w*)/)
+                  const decl = line.match(/^(?:type|const|var)\s+([A-Z]\w*)/)
+                  // a method of an unexported type is not part of the package API
+                  if (fn ? fn[1] && !/^[A-Z]/.test(fn[1]) : !decl) return
+                  total += 1
+                  if (!/^\s*\/\//.test(lines[i - 1] ?? '')) missing += 1
+                })
+                return { total, missing }
+              }
+            }
+
+            // Rust: `pub` fns, structs, enums, traits, types, consts, statics and modules, documented by ///,
+            // /** */ or #[doc] above (attributes in between are skipped). Not parsed: pub(crate) is not API.
+            function rustCounter() {
+              const item = /^\s*pub\s+(?:(?:async|const|unsafe)\s+|extern\s+"[^"]*"\s+)*(?:fn|struct|enum|trait|type|const|static|union|mod)\s+\w+/
+              return (file) => {
+                const lines = fs.readFileSync(file, 'utf8').split('\n')
+                let total = 0
+                let missing = 0
+                lines.forEach((line, i) => {
+                  if (!item.test(line)) return
+                  let j = i - 1
+                  while (j >= 0 && /^\s*#\[(?!doc)/.test(lines[j])) j -= 1
+                  total += 1
+                  if (!(j >= 0 && /^\s*(\/\/\/|#\[doc)|\*\/\s*$/.test(lines[j]))) missing += 1
+                })
+                return { total, missing }
+              }
+            }
+
+            const counter = { ts: tsCounter, go: goCounter, rust: rustCounter }[lang]
+            if (!counter || !out || !roots.length) {
+              console.error('usage: node docs-count.cjs <ts|go|rust> <output.json> <path>...')
+              process.exit(2)
+            }
+            const count = counter()
+            let total = 0
+            let missing = 0
+            for (const file of roots.flatMap((r) => files(r, LANGS[lang]))) {
+              const c = count(file)
+              total += c.total
+              missing += c.missing
+            }
+            if (total) {
+              fs.mkdirSync(path.dirname(out), { recursive: true })
+              fs.writeFileSync(out, JSON.stringify({ total, missing }))
+            }
+            console.log(`${lang}: ${total - missing} of ${total} exported items documented`)
+          DOCS
+            { [ -z "$TS_PATHS" ] ||
+                { npm install --silent --no-audit --no-fund --prefix /tmp/tsdocs typescript@5.9.3 > /dev/null &&
+                  NODE_PATH=/tmp/tsdocs/node_modules node /tmp/docs-count.cjs ts reports/docs-ts.json $TS_PATHS; }; } || echo "TypeScript skipped"
+            { [ -z "$GO_PATHS" ] || node /tmp/docs-count.cjs go reports/docs-go.json $GO_PATHS; } || echo "Go skipped"
+            { [ -z "$RUST_PATHS" ] || node /tmp/docs-count.cjs rust reports/docs-rust.json $RUST_PATHS; } || echo "Rust skipped"
+          fi
+
+          if [ -n "$DOCS_SITE_DIR" ]; then
+            echo "== Broken links of the docs website (lychee)"
+            { [ -z "$DOCS_BUILD" ] || sh -c "$DOCS_BUILD"; } &&
+              fetch https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-musl.tar.gz | tar xz -C /tmp &&
+              { /tmp/lychee-x86_64-unknown-linux-musl/lychee --no-progress --exclude-all-private --root-dir "$PWD/$DOCS_SITE_DIR" --fallback-extensions html \
+                  --format json --output reports/links-docs.json "$DOCS_SITE_DIR/**/*.html"; found_ok 2; } ||
+              echo "skipped"
+          fi
+          ls -l reports
+      - uses: actions/upload-artifact@v7
+        with:
+          name: quality-reports
+          path: reports/
+
+  # Coverage for Codacy's own pages and pull request checks (the dashboard reads the coverage from
+  # quality-reports). Needs the secret CODACY_PROJECT_TOKEN: in Codacy, the repo's Settings,
+  # Integrations, Repository API tokens. Without it (pull requests from forks) the upload is skipped.
+  # List the coverage files your test jobs write in `coverage-reports`.
+  codacy:
+    needs: [test]
+    if: always() && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    env:
+      CODACY_PROJECT_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: reports-*
+          path: reports/
+          merge-multiple: true
+      - uses: codacy/codacy-coverage-reporter-action@89d6c85cfafaec52c72b6c5e8b2878d33104c699  # v1.3.0
+        if: env.CODACY_PROJECT_TOKEN != ''
+        with:
+          project-token: ${{ env.CODACY_PROJECT_TOKEN }}
+          coverage-reports: reports/coverage-python.xml
