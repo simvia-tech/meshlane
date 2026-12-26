@@ -1,5 +1,5 @@
 """
-I/O for Gmsh's msh format (version 4.1, as used by Gmsh 4.2.2+), cf.
+I/O for Gmsh's MSH 4.1 format and mesh geometry from MSH 4.2, cf.
 <http://gmsh.info/doc/texinfo/gmsh.html#MSH-file-format>.
 """
 
@@ -32,7 +32,7 @@ def _size_type(data_size):
     return np.dtype(f"u{data_size}")
 
 
-def read_buffer(f, is_ascii: bool, data_size):
+def read_buffer(f, is_ascii: bool, data_size, *, msh42=False):
     # The format is specified at
     # <http://gmsh.info/doc/texinfo/gmsh.html#MSH-file-format>.
 
@@ -63,7 +63,9 @@ def read_buffer(f, is_ascii: bool, data_size):
         elif environ == "Entities":
             # Read physical tags and information on bounding entities.
             # The information is passed to the processing of elements.
-            physical_tags, bounding_entities = _read_entities(f, is_ascii, data_size)
+            physical_tags, bounding_entities = _read_entities(
+                f, is_ascii, data_size, msh42=msh42
+            )
         elif environ == "Nodes":
             points, point_tags, point_entities = _read_nodes(f, is_ascii, data_size)
         elif environ == "Elements":
@@ -78,6 +80,15 @@ def read_buffer(f, is_ascii: bool, data_size):
             )
         elif environ == "Periodic":
             periodic = _read_periodic(f, is_ascii, data_size)
+        elif msh42 and environ in (
+            "NodeData",
+            "ElementData",
+            "ElementNodeData",
+            "Polytopes",
+        ):
+            # The 4.1 reader would mistake block headers for field values
+            # or silently discard cells stored outside $Elements.
+            raise ReadError(f"MSH 4.2 ${environ} blocks are not supported.")
         elif environ == "NodeData":
             _read_data(f, "NodeData", point_data, data_size, is_ascii)
         elif environ == "ElementData":
@@ -112,7 +123,7 @@ def read_buffer(f, is_ascii: bool, data_size):
     )
 
 
-def _read_entities(f, is_ascii: bool, data_size):
+def _read_entities(f, is_ascii: bool, data_size, *, msh42=False):
     # Read the entity section. Return physical tags of the entities, and (for
     # entities of dimension > 0) the bounding entities (so points that form
     # the boundary of a line etc).
@@ -136,6 +147,10 @@ def _read_entities(f, is_ascii: bool, data_size):
                 num_BREP_ = fromfile(f, c_size_t, 1)[0]
                 # Store bounding entities
                 bounding_entities[d][tag] = fromfile(f, c_int, num_BREP_)
+                if msh42:
+                    # Embedded (dimension, tag) pairs are separate from the boundary.
+                    (num_embedded,) = fromfile(f, c_size_t, 1)
+                    fromfile(f, c_int, 2 * int(num_embedded))
 
     _fast_forward_to_end_block(f, "Entities")
     return physical_tags, bounding_entities

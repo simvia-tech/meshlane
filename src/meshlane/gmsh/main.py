@@ -38,6 +38,9 @@ def read_buffer(f):
         raise ReadError()
     fmt_version, data_size, is_ascii = _read_header(f)
 
+    if fmt_version == "4.2":
+        return _gmsh41.read_buffer(f, is_ascii, data_size, msh42=True)
+
     try:
         reader = _readers[fmt_version]
     except KeyError:

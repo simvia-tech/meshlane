@@ -57,6 +57,10 @@ and writes all of the following and converts smoothly between them:
   from the face groups (MED, Gmsh...), e.g. `meshlane convert mesh.med case/case.foam`
   then `meshlane binary case/case.foam`.
 - **Ansys/APDL** `.inp` / `.cdb` reader & writer for FEA interoperability.
+- **Gmsh** can also read standard elements from MSH 4.2 files written by Gmsh 5.
+  Embedded entity references are skipped. The reader rejects `$Polytopes`
+  and post-processing data blocks. For meshes with fields, export
+  as MSH 4.1 with `gmsh.option.setNumber("Mesh.MshFileVersion", 4.1)`.
 - **Ansys Fluent** `.msh` and `.msh.h5` (HDF5) reader: rebuilds the volume cells
   from the faces (tetra, pyramid, wedge, hexahedron, polyhedra; triangles, quads and
   polygons in 2D), ASCII and binary, with the named zones as groups.
