@@ -494,10 +494,14 @@ def write(filename, mesh):
         loc_to_eid = {}  # (original_block_index, local_index) -> element id
         for bi, b in kept:
             slot = type_slot[b.type]
+            # SHELL181 represents a triangle by assigning the same node to K and L.
+            triangular_shell = b.type == "triangle" and emap[b.type] == 181
             for li, conn in enumerate(b.data):
                 eid += 1
                 loc_to_eid[(bi, li)] = eid
                 nodes = [int(x) + 1 for x in conn]
+                if triangular_shell:
+                    nodes.append(nodes[-1])
                 first = [1, slot, 1, 1, 0, 0, 0, 0, len(nodes), 0, eid] + nodes[:8]
                 f.write("".join(f"{v:9d}" for v in first) + "\n")
                 if len(nodes) > 8:

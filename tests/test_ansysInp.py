@@ -362,6 +362,30 @@ class TestWrite:
         eblock_line = next(l for l in content.splitlines() if l.startswith("EBLOCK"))
         assert "1" in eblock_line
 
+    def test_shell181_triangle_repeats_last_node(self):
+        mesh = Mesh(
+            points=np.array(
+                [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1]], dtype=float
+            ),
+            cells=[
+                CellBlock("quad", np.array([[0, 1, 2, 3]])),
+                CellBlock("triangle", np.array([[1, 0, 4]])),
+            ],
+        )
+        content = _write_to_str(mesh)
+        assert "ET,1,181" in content and "ET,2,181" in content
+        lines = content.splitlines()
+        start = lines.index("(19i9)") + 1
+        # Node count, reserved field, element ID and one-based connectivity.
+        assert list(map(int, lines[start].split()))[8:] == [4, 0, 1, 1, 2, 3, 4]
+        assert list(map(int, lines[start + 1].split()))[8:] == [4, 0, 2, 2, 1, 5, 5]
+
+        restored = _read_from_str(content)
+        for kind in ("quad", "triangle"):
+            np.testing.assert_array_equal(
+                restored.cells_dict[kind], mesh.cells_dict[kind]
+            )
+
     def test_unknown_type_raises(self):
         from meshlane._exceptions import WriteError
         mesh = Mesh(
